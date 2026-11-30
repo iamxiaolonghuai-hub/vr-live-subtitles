@@ -1,0 +1,37 @@
+QWidget { font-family: "Microsoft YaHei UI"; font-size: 14px; color: #19283a; }
+QMainWindow, QWidget#shell { background: #edf2f7; }
+QFrame#header, QFrame#card, QTabWidget::pane { background: #fff; border: 1px solid #d0dce8; border-radius: 13px; }
+QFrame#apiService { background: #f5f8fb; border: 1px solid #d0dce8; border-radius: 8px; }
+QLabel#brand { font-size: 27px; font-weight: 700; color: #14243b; }
+QLabel#heading { font-size: 19px; font-weight: 700; color: #172b44; }
+QLabel#muted, QLabel#clock { color: #4b6176; font-size: 13px; }
+QLabel#label { font-size: 13px; font-weight: 600; }
+QLabel#status { color: #22496c; }
+QLabel#error { color: #a02632; }
+QPushButton, QComboBox, QLineEdit {
+    min-height: 39px; padding: 0 12px; border: 1px solid #b6c9da; border-radius: 7px; background: #fff;
+}
+QPushButton:hover { background: #edf6ff; border-color: #668cb1; }
+QLineEdit[readOnly="true"] { background: #f0f4f8; color: #405a72; }
+QFrame#apiService QComboBox, QFrame#apiService QLineEdit { min-height: 33px; padding: 0 9px; font-size: 13px; }
+QPushButton:focus, QComboBox:focus, QLineEdit:focus, QSlider:focus, QCheckBox:focus {
+    border: 2px solid #245ab4;
+}
+QPushButton:disabled, QComboBox:disabled, QLineEdit:disabled { color: #62768b; background: #f0f4f8; }
+QPushButton#primary { background: #184d99; color: #fff; border-color: #184d99; font-weight: 700; }
+QPushButton#primary:hover { background: #103d7d; }
+QPushButton#primary:focus { border: 2px solid #0d2f67; }
+QPushButton#primary:disabled { color: #526a84; background: #dce8f5; border-color: #c3d4e5; }
+QTabBar::tab {
+    min-height: 42px; padding: 0 20px; color: #425a73; margin-right: 5px;
+    border: 1px solid transparent; border-top-left-radius: 9px; border-top-right-radius: 9px;
+}
+QTabBar::tab:selected { color: #184d99; background: #fff; border-color: #d0dce8; font-weight: 700; }
+QTabBar::tab:focus { border-color: #245ab4; }
+QTabBar::tab:disabled { color: #728296; }
+QProgressBar { min-height: 6px; max-height: 6px; border: 0; border-radius: 3px; background: #e2ebf4; }
+QProgressBar::chunk { background: #3974bd; border-radius: 3px; }
+QSlider::groove:horizontal { height: 5px; border-radius: 2px; background: #d6e3ef; }
+QSlider::handle:horizontal { width: 15px; margin: -5px 0; border-radius: 7px; background: #245ab4; }
+QWidget#video { background: #111d2b; border-radius: 8px; }
+QLabel#video_placeholder { color: #c7d6e5; background: transparent; }

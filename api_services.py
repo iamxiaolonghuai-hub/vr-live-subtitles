@@ -112,11 +112,14 @@ class ApiEngine:
 
     @staticmethod
     def client_for(endpoint: ApiEndpoint):
-        return httpx.Client(
-            base_url=endpoint.base_url.rstrip("/") + "/",
-            headers={"Authorization": f"Bearer {endpoint.key}"} if endpoint.key else {},
-            timeout=httpx.Timeout(12, connect=5),
-        )
+        try:
+            return httpx.Client(
+                base_url=endpoint.base_url.rstrip("/") + "/",
+                headers={"Authorization": f"Bearer {endpoint.key}"} if endpoint.key else {},
+                timeout=httpx.Timeout(12, connect=5),
+            )
+        except FileNotFoundError as exc:
+            raise RuntimeError("API 初始化缺少 TLS 校验文件，请检查程序包或 SSL_CERT_FILE 配置。") from exc
 
     def close(self):
         self.clients.close()

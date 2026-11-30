@@ -31,6 +31,8 @@ QTabBar::tab:focus { border-color: #245ab4; }
 QTabBar::tab:disabled { color: #728296; }
 QProgressBar { min-height: 6px; max-height: 6px; border: 0; border-radius: 3px; background: #e2ebf4; }
 QProgressBar::chunk { background: #3974bd; border-radius: 3px; }
+QProgressBar#taskProgress { min-height: 18px; max-height: 18px; text-align: center; font-size: 12px; }
+QProgressBar#taskProgress::chunk { background: #9fc8ed; }
 QSlider::groove:horizontal { height: 5px; border-radius: 2px; background: #d6e3ef; }
 QSlider::handle:horizontal { width: 15px; margin: -5px 0; border-radius: 7px; background: #245ab4; }
 QWidget#video { background: #111d2b; border-radius: 8px; }

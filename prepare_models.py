@@ -7,10 +7,11 @@ from zipfile import ZipFile
 
 
 MODELS = Path(__file__).resolve().parent / ".models"
-WHISPER = MODELS / "whisper-base"
+WHISPER = MODELS / "whisper-small"
 TRANSLATION = MODELS / "translate-en_zh-1_9"
-ARGOS_URL = "https://argos-net.com/v1/translate-en_zh-1_9.argosmodel"
+JAPANESE_TO_ENGLISH = MODELS / "translate-ja_en-1_1"
 WHISPER_FILES = {"config.json", "model.bin", "tokenizer.json", "vocabulary.txt"}
+ARGOS_FILES = {"model/model.bin", "sentencepiece.model"}
 
 
 def model_ready(path: Path, files: set[str]) -> bool:
@@ -24,34 +25,39 @@ def prepare(whisper_source: Path | None = None) -> None:
             from huggingface_hub import snapshot_download
 
             whisper_source = Path(snapshot_download(
-                "Systran/faster-whisper-base",
-                revision="ebe41f70d5b6dfa9166e2c581c45c9c0cfc57b66",
+                "Systran/faster-whisper-small",
+                revision="536b0662742c02347bc0e980a01041f333bce120",
                 allow_patterns=sorted(WHISPER_FILES),
             ))
         WHISPER.mkdir(exist_ok=True)
         for file in WHISPER_FILES:
             shutil.copyfile(whisper_source / file, WHISPER / file)
 
-    files = {"model/model.bin", "sentencepiece.model"}
-    if not model_ready(TRANSLATION, files):
-        archive = MODELS / "translate-en_zh-1_9.argosmodel"
+    for directory in (TRANSLATION, JAPANESE_TO_ENGLISH):
+        prepare_argos(directory)
+    print("Offline models ready.", flush=True)
+
+
+def prepare_argos(directory: Path) -> None:
+    if not model_ready(directory, ARGOS_FILES):
+        name = f"{directory.name}.argosmodel"
+        archive = MODELS / name
         with TemporaryDirectory(dir=MODELS) as temp:
             folder = Path(temp)
             if not archive.is_file():
-                print("Downloading the English-to-Chinese model...", flush=True)
+                print(f"Downloading {name}...", flush=True)
                 archive = folder / "translation.zip"
-                with urlopen(ARGOS_URL, timeout=60) as response, archive.open("wb") as output:
+                with urlopen(f"https://argos-net.com/v1/{name}", timeout=60) as response, archive.open("wb") as output:
                     shutil.copyfileobj(response, output)
             with ZipFile(archive) as package:
                 for member in package.infolist():
                     path = Path(member.filename)
                     if "model" in path.parts or path.name in {"sentencepiece.model", "metadata.json"}:
                         package.extract(member, folder)
-            roots = [path for path in folder.iterdir() if path.is_dir() and model_ready(path, files)]
+            roots = [path for path in folder.iterdir() if path.is_dir() and model_ready(path, ARGOS_FILES)]
             if len(roots) != 1:
                 raise RuntimeError("Translation archive is missing model files")
-            shutil.copytree(roots[0], TRANSLATION, dirs_exist_ok=True)
-    print("Offline models ready.", flush=True)
+            shutil.copytree(roots[0], directory, dirs_exist_ok=True)
 
 
 if __name__ == "__main__":

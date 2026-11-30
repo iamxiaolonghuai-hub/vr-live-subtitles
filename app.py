@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -8,16 +9,20 @@ from PySide6.QtGui import QColor, QPainter
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
-    QLineEdit, QMainWindow, QProgressBar, QPushButton, QSlider, QStackedWidget, QTabWidget, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
+    QHeaderView, QLabel, QLineEdit, QMainWindow, QProgressBar, QPushButton, QSlider, QStackedWidget,
+    QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from api_services import ApiConfig, ApiEndpoint, PROVIDERS
 from credentials import credential_target, read_key, store_key
+from deovr import DeoVRClient, POSITION_TIMEOUT, local_media_path
+from folder_import import FolderImportDialog
 from live import playback_devices
 from overlay import CaptionPosition, HeadsetTrackingUnavailable, SteamOverlay, caption_image
 from subtitles import Timeline
-from workers import FileWorker, LiveWorker
+from task_queue import FINISHED, STATUS_LABELS, TranscriptionQueue
+from workers import LiveWorker
 
 
 ROOT = Path(__file__).resolve().parent
@@ -241,7 +246,10 @@ class Window(QMainWindow):
         self.overlay = SteamOverlay()
         self.worker = None
         self.closing = False
+        self.caption_page = 0
+        self.tasks = TranscriptionQueue(self)
         self.path = None
+        self.subtitle_path = None
         self.timeline = Timeline()
         self.caption = None
         self.live_failed = False
@@ -276,6 +284,8 @@ class Window(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.addTab(self.file_page(), "提前转录")
         self.tabs.addTab(self.live_page(), "实时 API")
+        self.tabs.addTab(self.deo_page(), "DeoVR 同步")
+        self.tabs.addTab(self.tasks_page(), "转录任务")
         self.tabs.currentChanged.connect(self.change_mode)
         content.addWidget(self.tabs, 3)
         content.addWidget(self.preview_card(), 2)
@@ -287,12 +297,18 @@ class Window(QMainWindow):
         layout = QVBoxLayout(page)
         layout.setContentsMargins(18, 14, 18, 14)
         layout.setSpacing(10)
-        layout.addWidget(label("为媒体生成字幕", "heading"))
-        layout.addWidget(label("在本机识别英语音轨并译成简体中文。", "muted", wrap=True))
+        layout.addWidget(label("媒体字幕", "heading"))
+        layout.addWidget(label("打开媒体时自动加载同名 SRT，也可以手动选择字幕。", "muted", wrap=True))
         self.file_name = label("尚未选择文件", "label", wrap=True)
         self.choose_button = button("选择音频或视频", self.choose_file)
+        self.load_srt_button = button("加载 SRT", self.load_srt)
+        self.import_folder_button = button("导入文件夹", self.import_folder)
         layout.addWidget(self.file_name)
-        layout.addWidget(self.choose_button)
+        file_actions = row(self.choose_button, self.load_srt_button, self.import_folder_button)
+        file_actions.setStretch(0, 2)
+        file_actions.setStretch(1, 1)
+        file_actions.setStretch(2, 1)
+        layout.addLayout(file_actions)
 
         self.media_preview = QStackedWidget(objectName="video")
         self.media_preview.setMinimumHeight(135)
@@ -325,15 +341,32 @@ class Window(QMainWindow):
         transport.setStretch(1, 1)
         layout.addLayout(transport)
 
-        self.file_status = label("选择文件后即可转录。", "status", wrap=True)
+        self.file_status = label("选择媒体或加载已有字幕。", "status", wrap=True)
         self.file_progress = QProgressBar(textVisible=False)
         self.file_progress.setAccessibleName("转录进度")
-        self.start_file = button("开始提前转录", self.transcribe_file, primary=True)
+        source_language = label("音轨语言", "label")
+        self.offline_language = QComboBox()
+        self.offline_language.setAccessibleName("本地转录音轨语言")
+        for name, code in (
+            ("自动识别", None), ("日语", "ja"), ("英语", "en"), ("中文", "zh"),
+            ("韩语", "ko"), ("法语", "fr"), ("西班牙语", "es"),
+        ):
+            self.offline_language.addItem(name, code)
+        saved = self.settings.value("offline/language", "")
+        self.offline_language.setCurrentIndex(max(0, self.offline_language.findData(saved)))
+        self.offline_language.currentIndexChanged.connect(
+            lambda _index: self.settings.setValue("offline/language", self.offline_language.currentData() or "")
+        )
+        source_language.setBuddy(self.offline_language)
+        audio_options = row(source_language, self.offline_language)
+        audio_options.setStretch(1, 1)
+        self.start_file = button("加入转录任务", self.transcribe_file, primary=True)
         self.start_file.setEnabled(False)
         self.export_button = button("导出 SRT", self.export_srt)
         self.export_button.setEnabled(False)
         layout.addWidget(self.file_status)
         layout.addWidget(self.file_progress)
+        layout.addLayout(audio_options)
         layout.addLayout(row(self.start_file, self.export_button))
         return page
 
@@ -381,6 +414,74 @@ class Window(QMainWindow):
         layout.addWidget(self.audio_level)
         self.start_live = button("开始实时翻译", self.translate_live, primary=True)
         layout.addWidget(self.start_live)
+        return page
+
+    def deo_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(18, 14, 18, 14)
+        layout.setSpacing(12)
+        layout.addWidget(label("跟随 DeoVR 播放", "heading"))
+        layout.addWidget(label("在同一台电脑的 DeoVR 设置中启用 Enable remote control，再在 DeoVR 打开视频。", "muted", wrap=True))
+        self.deo_client = DeoVRClient(self)
+        self.deo_playback = None
+        self.deo_media = None
+        self.deo_source = None
+        self.deo_timeline = Timeline()
+        self.deo_next_lookup = 0.0
+        self.deo_timer = QTimer(self, interval=80)
+        self.deo_timer.timeout.connect(self.update_deo_caption)
+        self.deo_client.playback_changed.connect(self.set_deo_playback)
+        self.deo_client.status_changed.connect(self.set_deo_connection)
+        self.deo_connect = button("连接 DeoVR", self.toggle_deo)
+        self.deo_load_button = button("手动加载 SRT", self.load_deo_srt)
+        self.deo_load_button.setEnabled(False)
+        layout.addLayout(row(self.deo_connect, self.deo_load_button))
+        self.deo_connection = label("DeoVR 未连接", "status", wrap=True)
+        self.deo_title = label("等待视频", "label", wrap=True)
+        self.deo_clock = label("—", "clock")
+        self.deo_subtitle_status = label("本地视频会自动查找同名 SRT。", "muted", wrap=True)
+        for widget in (self.deo_connection, self.deo_title, self.deo_clock, self.deo_subtitle_status):
+            layout.addWidget(widget)
+        layout.addStretch()
+        return page
+
+    def tasks_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(18, 14, 18, 14)
+        layout.setSpacing(9)
+        layout.addWidget(label("本地转录任务", "heading"))
+        self.task_count = label("最多同时转录 2 个视频。", "muted", wrap=True)
+        layout.addWidget(self.task_count)
+        self.task_rows = {}
+        self.task_table = QTableWidget(0, 3)
+        self.task_table.setHorizontalHeaderLabels(["媒体文件", "状态", "进度"])
+        header = self.task_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        self.task_table.setColumnWidth(2, 104)
+        self.task_table.verticalHeader().hide()
+        self.task_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.task_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.task_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.task_table.setAlternatingRowColors(True)
+        self.task_table.itemSelectionChanged.connect(self.update_task_actions)
+        self.task_table.cellDoubleClicked.connect(lambda *_: self.open_task_media())
+        layout.addWidget(self.task_table, 1)
+        self.task_detail = label("选择任务查看详情。", "muted", wrap=True)
+        layout.addWidget(self.task_detail)
+        self.task_pause = button("暂停任务", self.toggle_task_pause)
+        self.task_cancel = button("取消任务", self.cancel_task)
+        self.task_open = button("打开媒体", self.open_task_media)
+        for action in (self.task_pause, self.task_cancel, self.task_open):
+            action.setEnabled(False)
+        layout.addLayout(row(self.task_pause, self.task_cancel, self.task_open))
+        self.tasks.added.connect(self.task_added)
+        self.tasks.changed.connect(self.task_changed)
+        self.tasks.completed.connect(self.offline_completed)
+        self.tasks.idle.connect(self.finish_close)
         return page
 
     def preview_card(self):
@@ -465,73 +566,190 @@ class Window(QMainWindow):
             self.set_status(self.live_status, f"读取播放设备失败。{exc}", True)
 
     def change_mode(self, index):
+        if index == 3:
+            return
+        self.caption_page = index
         self.caption_timer.stop()
         self.display(None)
-        if index == 1:
+        if index != 0:
             self.media.pause()
-        else:
+        if index == 0:
             self.update_position(self.media.position())
+        elif index == 2:
+            self.update_deo_caption()
 
     def choose_file(self):
-        path, _ = QFileDialog.getOpenFileName(self, "选择音频或视频", str(self.path.parent) if self.path else "",
+        current = self.path or self.subtitle_path
+        path, _ = QFileDialog.getOpenFileName(self, "选择音频或视频", str(current.parent) if current else "",
             "音频与视频 (*.wav *.mp3 *.m4a *.flac *.ogg *.aac *.opus *.mp4 *.mkv *.mov *.webm *.avi *.wmv);;所有文件 (*)")
         if not path:
             return
-        self.path = Path(path)
-        self.timeline = Timeline()
+        self.open_media(Path(path))
+
+    def open_media(self, selected, task=None):
+        if self.path is not None and self.path != selected:
+            self.subtitle_path = None
+            self.timeline = Timeline()
+        self.path = selected
+        if task and task.unsaved_timeline:
+            self.subtitle_path = None
+            self.timeline = task.unsaved_timeline
+        elif task and task.saved_path:
+            try:
+                self.timeline = Timeline.read_srt(task.saved_path)
+                self.subtitle_path = task.saved_path
+            except (OSError, ValueError):
+                self.subtitle_path = None
+                self.timeline = Timeline()
+        sidecar_error = self.load_sidecar() if not self.timeline.cues else ""
         self.file_name.setText(self.path.name)
         self.file_name.setToolTip(str(self.path))
         self.media_placeholder.setText("音轨播放预览")
-        self.file_progress.setValue(0)
-        self.export_button.setEnabled(False)
+        self.file_progress.setValue(100 if self.timeline.cues else 0)
+        self.export_button.setEnabled(bool(self.timeline.cues))
         self.start_file.setEnabled(True)
         self.play_button.setEnabled(True)
         self.display(None)
-        self.media.setSource(QUrl.fromLocalFile(path))
-        self.set_status(self.file_status, "已选文件，可以开始转录。")
-
-    def transcribe_file(self):
-        if self.worker:
-            self.stop_worker(self.start_file, self.file_status)
-            return
-        if self.path is None:
-            return
-        self.media.pause()
-        self.timeline = Timeline()
-        self.display(None)
-        self.choose_button.setEnabled(False)
-        self.export_button.setEnabled(False)
-        self.file_progress.setValue(0)
-        self.start_file.setText("取消转录")
-        self.tabs.setTabEnabled(1, False)
-        self.worker = FileWorker(self.path, self)
-        self.worker.progress.connect(self.file_progress_changed)
-        self.worker.result.connect(self.file_result)
-        self.worker.failed.connect(lambda message: self.set_status(self.file_status, f"转录失败。{message}", True))
-        self.worker.finished.connect(self.file_finished)
-        self.worker.start()
-
-    def file_progress_changed(self, message, percent):
-        if self.worker and not self.worker.cancel.is_set():
+        self.media.setSource(QUrl.fromLocalFile(str(selected)))
+        if sidecar_error:
+            self.set_status(self.file_status, sidecar_error, True)
+        elif self.subtitle_path:
+            self.report_loaded_subtitles()
+        else:
+            message = "可播放预览或导出 SRT。" if self.timeline.cues else "可加载 SRT 或加入转录任务。"
             self.set_status(self.file_status, message)
-            self.file_progress.setValue(percent)
-
-    def file_result(self, cues):
-        if not self.worker or self.worker.cancel.is_set():
-            return
-        self.timeline = Timeline(cues)
-        self.set_status(self.file_status, f"生成 {len(cues)} 条字幕。可播放预览或导出 SRT。" if cues else "未检测到英语语音。")
-        self.export_button.setEnabled(bool(cues))
         self.update_position(self.media.position())
 
-    def file_finished(self):
-        if self.worker.cancel.is_set():
-            self.set_status(self.file_status, "转录已取消。")
-        self.choose_button.setEnabled(True)
-        self.start_file.setEnabled(True)
-        self.start_file.setText("开始提前转录")
-        self.tabs.setTabEnabled(1, True)
-        self.release_worker()
+    def load_sidecar(self):
+        try:
+            result = Timeline.find_beside(self.path)
+        except ValueError as exc:
+            return str(exc)
+        if result:
+            self.subtitle_path, self.timeline = result
+        return ""
+
+    def load_srt(self):
+        current = self.subtitle_path or self.path
+        path, _ = QFileDialog.getOpenFileName(
+            self, "加载已有字幕", str(current.parent) if current else "", "SubRip 字幕 (*.srt)"
+        )
+        if not path:
+            return
+        selected = Path(path)
+        try:
+            timeline = Timeline.read_srt(selected)
+        except (OSError, ValueError) as exc:
+            self.set_status(self.file_status, f"加载字幕失败。{exc}", True)
+            return
+        self.subtitle_path = selected
+        self.timeline = timeline
+        self.file_progress.setValue(100)
+        self.export_button.setEnabled(self.path is not None)
+        self.report_loaded_subtitles()
+        self.update_position(self.media.position())
+
+    def report_loaded_subtitles(self):
+        next_step = "点击「播放预览」同步显示。" if self.path else "请选择对应的音频或视频。"
+        self.set_status(self.file_status, f"已加载 {self.subtitle_path.name} · {len(self.timeline.cues)} 条。{next_step}")
+
+    def transcribe_file(self):
+        if self.path:
+            self.queue_media([self.path])
+
+    def import_folder(self):
+        selected = QFileDialog.getExistingDirectory(
+            self, "选择视频文件夹", str(self.path.parent) if self.path else ""
+        )
+        if not selected:
+            return
+        dialog = FolderImportDialog(Path(selected), self)
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self.queue_media(dialog.selected_paths())
+        finally:
+            dialog.deleteLater()
+
+    def queue_media(self, files):
+        created = self.tasks.enqueue(files, self.bilingual.isChecked(), self.offline_language.currentData())
+        self.tabs.setCurrentIndex(3)
+        if created:
+            self.task_table.selectRow(self.task_rows[created[0]])
+        else:
+            self.task_detail.setText("这些文件已有进行中的任务。")
+
+    def task_added(self, task):
+        index = self.task_table.rowCount()
+        self.task_rows[task] = index
+        self.task_table.insertRow(index)
+        name = QTableWidgetItem(task.path.name)
+        name.setToolTip(str(task.path))
+        self.task_table.setItem(index, 0, name)
+        self.task_table.setItem(index, 1, QTableWidgetItem())
+        progress = QProgressBar(objectName="taskProgress")
+        progress.setValue(0)
+        progress.setAccessibleName(f"{task.path.name} 转录进度")
+        self.task_table.setCellWidget(index, 2, progress)
+        self.task_changed(task)
+
+    def task_changed(self, task):
+        index = self.task_rows[task]
+        state = self.task_table.item(index, 1)
+        state.setText(STATUS_LABELS[task.status])
+        state.setToolTip(task.detail)
+        progress = self.task_table.cellWidget(index, 2)
+        progress.setValue(task.progress)
+        active = sum(item.worker is not None for item in self.tasks.tasks)
+        waiting = sum(item.status == "waiting" for item in self.tasks.tasks)
+        self.task_count.setText(f"共 {len(self.tasks.tasks)} 项 · 处理中 {active} · 排队 {waiting}")
+        if task.path == self.path and task.status != "completed":
+            self.file_progress.setValue(task.progress)
+            info = task.detail if task.status in {"running", "failed"} and task.detail else STATUS_LABELS[task.status]
+            self.set_status(self.file_status, info, task.status == "failed")
+        self.update_task_actions()
+
+    def current_task(self):
+        index = self.task_table.currentRow()
+        return self.tasks.tasks[index] if 0 <= index < len(self.tasks.tasks) else None
+
+    def update_task_actions(self):
+        task = self.current_task()
+        status = task.status if task else ""
+        self.task_pause.setEnabled(status in {"waiting", "running", "paused", "pausing"})
+        self.task_pause.setText("继续任务" if status in {"paused", "pausing"} else "暂停任务")
+        self.task_cancel.setEnabled(bool(task and status not in FINISHED and status != "cancelling"))
+        self.task_open.setEnabled(bool(task and self.tabs.isTabEnabled(0)))
+        self.task_detail.setText((task.detail or STATUS_LABELS[status]) if task else "选择任务查看详情。")
+
+    def toggle_task_pause(self):
+        task = self.current_task()
+        if task:
+            if task.status in {"paused", "pausing"}:
+                self.tasks.resume(task)
+            else:
+                self.tasks.pause(task)
+
+    def cancel_task(self):
+        task = self.current_task()
+        if task:
+            self.tasks.cancel(task)
+
+    def open_task_media(self):
+        task = self.current_task()
+        if task and self.tabs.isTabEnabled(0):
+            self.open_media(task.path, task)
+            self.tabs.setCurrentIndex(0)
+
+    def offline_completed(self, task, timeline):
+        if self.path == task.path:
+            self.timeline = timeline
+            self.subtitle_path = task.saved_path
+            self.set_status(self.file_status, task.detail, bool(task.unsaved_timeline))
+            self.export_button.setEnabled(bool(timeline.cues))
+            self.update_position(self.media.position())
+        if task.saved_path and self.deo_playback and local_media_path(self.deo_playback.path) == task.path:
+            self.set_deo_subtitles(task.saved_path, timeline)
+            self.update_deo_caption()
 
     def export_srt(self):
         suggested = str(self.path.with_suffix(".zh.srt"))
@@ -550,6 +768,15 @@ class Window(QMainWindow):
         if self.media.isPlaying():
             self.media.pause()
         else:
+            if self.path and not self.timeline.cues:
+                sidecar_error = self.load_sidecar()
+                if self.subtitle_path:
+                    self.file_progress.setValue(100)
+                    self.export_button.setEnabled(True)
+                    self.report_loaded_subtitles()
+                    self.update_position(self.media.position())
+                elif sidecar_error:
+                    self.set_status(self.file_status, sidecar_error, True)
             self.media.play()
 
     def playback_changed(self, state):
@@ -564,7 +791,7 @@ class Window(QMainWindow):
         if not self.seek.isSliderDown():
             self.seek.setValue(position)
         self.time_label.setText(f"{clock(position)} / {clock(self.media.duration())}")
-        if self.tabs.currentIndex() == 0:
+        if self.caption_page == 0:
             self.caption_timer.stop()
             cue = self.timeline.at(position)
             self.display((cue.translated, cue.original) if cue else None)
@@ -572,6 +799,99 @@ class Window(QMainWindow):
     def seek_with_keyboard(self, _action):
         if not self.seek.isSliderDown():
             self.media.setPosition(self.seek.sliderPosition())
+
+    def toggle_deo(self):
+        if self.deo_client.requested:
+            self.deo_client.stop()
+        else:
+            self.deo_client.start()
+
+    def set_deo_connection(self, message, failed):
+        active = self.deo_client.requested
+        self.deo_connect.setText("断开 DeoVR" if active else "连接 DeoVR")
+        self.set_status(self.deo_connection, message, failed)
+        if active:
+            self.deo_timer.start()
+        else:
+            self.deo_timer.stop()
+            self.deo_media = None
+            self.deo_source = None
+            self.deo_timeline = Timeline()
+
+    def set_deo_playback(self, playback):
+        self.deo_playback = playback
+        if playback and playback.path != self.deo_media:
+            self.deo_media = playback.path
+            self.deo_source = None
+            self.deo_timeline = Timeline()
+            self.deo_next_lookup = 0.0
+        self.update_deo_caption()
+
+    def set_deo_subtitles(self, path, timeline):
+        self.deo_source = path
+        self.deo_timeline = timeline
+        self.deo_subtitle_status.setText(f"已加载 {path.name} · {len(timeline.cues)} 条")
+
+    def load_deo_srt(self):
+        playing = self.deo_playback
+        if not playing:
+            return
+        media = local_media_path(playing.path)
+        initial = self.deo_source or media
+        path, _ = QFileDialog.getOpenFileName(
+            self, "加载 DeoVR 字幕", str(initial.parent) if initial else "", "SubRip 字幕 (*.srt)"
+        )
+        if not path or not self.deo_playback or self.deo_playback.path != playing.path:
+            return
+        selected = Path(path)
+        try:
+            timeline = Timeline.read_srt(selected)
+        except (OSError, ValueError) as exc:
+            self.set_status(self.deo_connection, f"加载字幕失败。{exc}", True)
+            return
+        self.set_status(self.deo_connection, "DeoVR 已连接。")
+        self.set_deo_subtitles(selected, timeline)
+        self.update_deo_caption()
+
+    def update_deo_caption(self):
+        if self.caption_page != 2:
+            return
+        playing = self.deo_playback
+        now = time.monotonic()
+        if not playing or now - playing.received_at > POSITION_TIMEOUT:
+            self.deo_load_button.setEnabled(False)
+            self.deo_title.setText("等待视频")
+            self.deo_clock.setText("—")
+            self.deo_subtitle_status.setText("在 DeoVR 打开视频后开始同步。")
+            if not self.caption_timer.isActive():
+                self.display(None)
+            return
+        self.deo_load_button.setEnabled(True)
+        media = local_media_path(playing.path)
+        title = media.name if media else QUrl(playing.path).fileName() or "当前视频"
+        self.deo_title.setText(title)
+        position = playing.position_ms(now)
+        state = "播放中" if playing.playing else "已暂停"
+        self.deo_clock.setText(f"{state} · {clock(position)} / {clock(round(playing.duration * 1000))}")
+        if self.deo_source:
+            self.deo_subtitle_status.setText(f"已加载 {self.deo_source.name} · {len(self.deo_timeline.cues)} 条")
+        elif now >= self.deo_next_lookup:
+            self.deo_next_lookup = now + 1.5
+            self.find_deo_subtitles(media)
+        cue = self.deo_timeline.at(position)
+        self.display((cue.translated, cue.original) if cue else None)
+
+    def find_deo_subtitles(self, media):
+        try:
+            result = Timeline.find_beside(media) if media else None
+        except ValueError as exc:
+            self.deo_subtitle_status.setText(str(exc))
+            return
+        if result:
+            self.set_deo_subtitles(*result)
+        else:
+            tip = "等待同名 SRT，也可以手动加载。" if media else "可以为当前视频手动加载 SRT。"
+            self.deo_subtitle_status.setText(tip)
 
     def api_config(self):
         speech = self.speech_service.endpoint()
@@ -604,6 +924,8 @@ class Window(QMainWindow):
         for widget in (self.speech_service, self.translation_service, self.devices, self.refresh_button):
             widget.setEnabled(False)
         self.tabs.setTabEnabled(0, False)
+        self.tabs.setTabEnabled(2, False)
+        self.update_task_actions()
         self.start_live.setText("停止实时翻译")
         self.set_status(self.live_status, "正在打开播放设备")
         self.worker = LiveWorker(self.devices.currentData(), config, self)
@@ -640,6 +962,8 @@ class Window(QMainWindow):
         for widget in (self.speech_service, self.translation_service, self.devices, self.refresh_button, self.start_live):
             widget.setEnabled(True)
         self.tabs.setTabEnabled(0, True)
+        self.tabs.setTabEnabled(2, True)
+        self.update_task_actions()
         self.start_live.setText("开始实时翻译")
         self.release_worker()
 
@@ -651,7 +975,10 @@ class Window(QMainWindow):
     def release_worker(self):
         self.worker.deleteLater()
         self.worker = None
-        if self.closing:
+        self.finish_close()
+
+    def finish_close(self):
+        if self.closing and not self.worker and not self.tasks.has_active_workers():
             QTimer.singleShot(0, self.close)
 
     def toggle_vr(self):
@@ -771,13 +1098,16 @@ class Window(QMainWindow):
 
     def closeEvent(self, event):
         self.media.stop()
-        if self.worker:
+        self.tasks.shutdown()
+        if self.worker or self.tasks.has_active_workers():
             event.ignore()
             self.closing = True
             self.setEnabled(False)
-            self.worker.cancel.set()
+            if self.worker:
+                self.worker.cancel.set()
             return
         self.disconnect_vr("SteamVR 已断开")
+        self.deo_client.stop()
         self.speech_service.save_profile()
         self.translation_service.save_profile()
         self.settings.sync()

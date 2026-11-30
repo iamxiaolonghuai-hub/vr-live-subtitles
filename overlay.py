@@ -40,7 +40,7 @@ def caption_image(chinese: str, original: str = "", background_transparency: int
 
 
 def draw_lines(painter: QPainter, text: str, y: int, size: int, maximum: int, ink, weight):
-    text = " ".join(text.split())
+    text = "\u2028".join(" ".join(line.split()) for line in text.splitlines() if line.strip())
     font = QFont(FONT)
     font.setPixelSize(size)
     font.setWeight(weight)
@@ -64,7 +64,8 @@ def draw_lines(painter: QPainter, text: str, y: int, size: int, maximum: int, in
         length = line.textLength()
         start = line.textStart()
         if index == maximum - 1 and start + length < len(text):
-            ellipsis = metrics.elidedText(text[start:], Qt.TextElideMode.ElideRight, 936)
+            remaining = text[start:].replace("\u2028", " ")
+            ellipsis = metrics.elidedText(remaining, Qt.TextElideMode.ElideRight, 936)
             x = 512 - metrics.horizontalAdvance(ellipsis) / 2
             painter.drawText(QPointF(x, y + metrics.ascent()), ellipsis)
         else:

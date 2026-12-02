@@ -366,6 +366,7 @@ class Window(QMainWindow):
         self.media_placeholder = label("媒体预览", "video_placeholder")
         self.media_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.video = QVideoWidget()
+        self.video.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.media_preview.addWidget(self.media_placeholder)
         self.media_preview.addWidget(self.video)
         self.media = QMediaPlayer(self)

@@ -3,7 +3,8 @@ from itertools import product
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from PySide6.QtCore import QRectF, QSettings
+from PySide6.QtCore import QRectF, QSettings, QSize
+from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import QApplication
 
 from app import MAX_HORIZONTAL_CM, MAX_VERTICAL_CM, Preview, Window
@@ -40,14 +41,20 @@ class PreviewLayoutTests(unittest.TestCase):
                 def __init__(self, fmt, *_):
                     super().__init__(f"{directory}/desktop.ini", fmt)
 
+            class FullSizeVideo(QVideoWidget):
+                def sizeHint(self):
+                    return QSize(1920, 1080)
+
             with (
                 patch("app.QSettings", PreviewSettings),
                 patch("app.playback_devices", return_value=[(1, "Test playback")]),
                 patch("app.read_key", return_value=""),
+                patch("app.QVideoWidget", FullSizeVideo),
             ):
                 window = Window()
             try:
                 window.show()
+                window.media_preview.setCurrentWidget(window.video)
                 parent = window.centralWidget()
                 for width, height in ((875, 665), (1010, 700), (1440, 900)):
                     with self.subTest(width=width, height=height):
@@ -56,7 +63,11 @@ class PreviewLayoutTests(unittest.TestCase):
                         media_bottom = window.media_preview.mapTo(parent, window.media_preview.rect().bottomLeft()).y()
                         playback_top = window.play_button.mapTo(parent, window.play_button.rect().topLeft()).y()
                         self.assertLess(media_bottom, playback_top)
-                        self.assertEqual(window.tabs.currentWidget().horizontalScrollBar().maximum(), 0)
+                        page = window.tabs.currentWidget()
+                        self.assertEqual(page.horizontalScrollBar().maximum(), 0)
+                        self.assertTrue(page.viewport().rect().contains(
+                            window.start_file.mapTo(page.viewport(), window.start_file.rect().bottomRight())
+                        ))
                         self.assertEqual(
                             window.preview.parentWidget().y(),
                             window.tabs.y() + window.tabs.tabBar().height(),

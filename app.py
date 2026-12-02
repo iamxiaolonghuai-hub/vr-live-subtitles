@@ -4,29 +4,33 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, QSettings, QSignalBlocker, QTimer, Qt, QUrl, Signal
+from PySide6.QtCore import QPointF, QRectF, QSettings, QSignalBlocker, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QMainWindow, QProgressBar, QPushButton, QSlider, QStackedWidget,
+    QHeaderView, QLabel, QLineEdit, QMainWindow, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSlider, QStackedWidget,
     QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from api_services import ApiConfig, ApiEndpoint, PROVIDERS
+from api_services import LOCAL_SPEECH, ApiConfig, ApiEndpoint, PROVIDERS
 from credentials import credential_target, read_key, store_key
 from deovr import DeoVRClient, POSITION_TIMEOUT, local_media_path
 from folder_import import FolderImportDialog
+from languages import language_name, language_picker, set_language_choice
 from live import playback_devices
-from overlay import CaptionPosition, HeadsetTrackingUnavailable, SteamOverlay, caption_image
+from offline import OFFLINE_PROFILES
+from overlay import OVERLAY_WIDTH_METERS, CaptionPosition, HeadsetTrackingUnavailable, SteamOverlay, caption_image
 from subtitles import Timeline
 from task_queue import FINISHED, STATUS_LABELS, TranscriptionQueue
-from workers import LiveWorker
+from workers import LanguageProbe, LiveWorker
 
 
 ROOT = Path(__file__).resolve().parent
 SAMPLE = ("我们在下一道门会合。", "Meet me at the next door.")
+MAX_HORIZONTAL_CM = 100
+MAX_VERTICAL_CM = 70
 
 
 def label(text, role="", wrap=False):
@@ -52,6 +56,15 @@ def row(*widgets):
     for widget in widgets:
         layout.addWidget(widget)
     return layout
+
+
+def offline_model_picker(accessible_name):
+    picker = QComboBox()
+    picker.setAccessibleName(accessible_name)
+    for profile, name in OFFLINE_PROFILES.items():
+        picker.addItem(name, profile)
+    picker.setToolTip("日语直译和 Hy-MT2 任务会单独运行。")
+    return picker
 
 
 class ServiceEditor(QFrame):
@@ -132,6 +145,15 @@ class ServiceEditor(QFrame):
         self.model.setCursorPosition(0)
         self.model.setReadOnly(not preset_model)
         self.model.setPlaceholderText("服务支持的模型名" if preset_model else "由服务自动选择")
+        local = self.active in LOCAL_SPEECH
+        self.address.setEnabled(not local)
+        self.key.setEnabled(not local)
+        self.model.setEnabled(not local)
+        if local:
+            self.model.setPlaceholderText("Whisper large-v2 日中" if self.active == "japanese_direct" else "Whisper small")
+            self.key.setPlaceholderText("无需密钥")
+        else:
+            self.key.setPlaceholderText("保存在 Windows")
         self.load_key()
 
     def profile_group(self):
@@ -144,6 +166,8 @@ class ServiceEditor(QFrame):
             self.load_key()
 
     def current_key_target(self):
+        if self.active in LOCAL_SPEECH:
+            return None
         endpoint = self.endpoint()
         try:
             endpoint.validate_address(self.title)
@@ -208,10 +232,25 @@ class ServiceEditor(QFrame):
 class Preview(QWidget):
     def __init__(self):
         super().__init__()
-        self.setMinimumHeight(145)
+        self.setMinimumHeight(154)
+        self.setMaximumHeight(220)
         self.setAccessibleName("头显字幕预览")
         self.image = None
         self.placement = CaptionPosition()
+
+    def caption_rect(self, panel):
+        area = panel.adjusted(10, 10, -10, -10)
+        aspect_ratio = self.image.width() / self.image.height()
+        position = self.placement
+        frame_width = min(area.width(), area.height() * 16 / 9)
+        projected_width = frame_width * OVERLAY_WIDTH_METERS / position.distance
+        width = min(projected_width, area.width() * 0.9, area.height() * aspect_ratio * 0.9)
+        height = width / aspect_ratio
+        x = (area.width() - width) / 2 * position.horizontal / (MAX_HORIZONTAL_CM / 100)
+        y = (area.height() - height) / 2 * position.vertical / (MAX_VERTICAL_CM / 100)
+        target = QRectF(0, 0, width, height)
+        target.moveCenter(area.center() + QPointF(x, -y))
+        return target
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -225,14 +264,7 @@ class Preview(QWidget):
             painter.setPen(QColor("#c6d5e4"))
             painter.drawText(panel, Qt.AlignmentFlag.AlignCenter, "等待字幕")
         else:
-            position = self.placement
-            scale = panel.width() / position.distance
-            width = 1.10 * scale
-            height = width / 4
-            x = panel.center().x() + 0.61 * scale * position.horizontal
-            y = panel.center().y() - 0.61 * scale * position.vertical
-            painter.setClipRect(panel.adjusted(4, 4, -4, -4))
-            painter.drawImage(QRectF(x - width / 2, y - height / 2, width, height), self.image)
+            painter.drawImage(self.caption_rect(panel), self.image)
 
 
 class Window(QMainWindow):
@@ -247,8 +279,11 @@ class Window(QMainWindow):
         self.worker = None
         self.closing = False
         self.caption_page = 0
-        self.tasks = TranscriptionQueue(self)
+        self.tasks = TranscriptionQueue(self, settings=self.settings)
         self.path = None
+        self.media_probe = None
+        self.probe_request = None
+        self.file_detected = None
         self.subtitle_path = None
         self.timeline = Timeline()
         self.caption = None
@@ -281,29 +316,45 @@ class Window(QMainWindow):
 
         content = QHBoxLayout()
         content.setSpacing(14)
-        self.tabs = QTabWidget()
-        self.tabs.addTab(self.file_page(), "提前转录")
-        self.tabs.addTab(self.live_page(), "实时 API")
-        self.tabs.addTab(self.deo_page(), "DeoVR 同步")
-        self.tabs.addTab(self.tasks_page(), "转录任务")
+        self.tabs = QTabWidget(shell)
+        self.tabs.addTab(self.scrollable_page(self.file_page()), "提前转录")
+        self.tabs.addTab(self.scrollable_page(self.live_page()), "实时 API")
+        self.tabs.addTab(self.scrollable_page(self.deo_page()), "DeoVR 同步")
+        self.tabs.addTab(self.scrollable_page(self.tasks_page()), "转录任务")
         self.tabs.currentChanged.connect(self.change_mode)
-        content.addWidget(self.tabs, 3)
-        content.addWidget(self.preview_card(), 2)
+        self.tabs.tabBar().ensurePolished()
+        sidebar = QVBoxLayout()
+        sidebar.setSpacing(0)
+        sidebar.addSpacing(self.tabs.tabBar().sizeHint().height())
+        sidebar.addWidget(self.preview_card(), 1)
+        content.addWidget(self.tabs, 2)
+        content.addLayout(sidebar, 1)
         layout.addLayout(content, 1)
         self.refresh_devices()
 
+    @staticmethod
+    def scrollable_page(page):
+        scroll = QScrollArea(objectName="workspacePage")
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(page)
+        return scroll
+
     def file_page(self):
-        page = QWidget()
+        page = QWidget(objectName="filePage")
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(18, 14, 18, 14)
-        layout.setSpacing(10)
+        layout.setContentsMargins(13, 9, 13, 9)
+        layout.setSpacing(8)
         layout.addWidget(label("媒体字幕", "heading"))
-        layout.addWidget(label("打开媒体时自动加载同名 SRT，也可以手动选择字幕。", "muted", wrap=True))
         self.file_name = label("尚未选择文件", "label", wrap=True)
+        self.file_name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.file_language_hint = label("", "muted")
         self.choose_button = button("选择音频或视频", self.choose_file)
         self.load_srt_button = button("加载 SRT", self.load_srt)
         self.import_folder_button = button("导入文件夹", self.import_folder)
-        layout.addWidget(self.file_name)
+        file_info = row(self.file_name, self.file_language_hint)
+        file_info.setStretch(0, 1)
+        layout.addLayout(file_info)
         file_actions = row(self.choose_button, self.load_srt_button, self.import_folder_button)
         file_actions.setStretch(0, 2)
         file_actions.setStretch(1, 1)
@@ -311,7 +362,7 @@ class Window(QMainWindow):
         layout.addLayout(file_actions)
 
         self.media_preview = QStackedWidget(objectName="video")
-        self.media_preview.setMinimumHeight(135)
+        self.media_preview.setMinimumHeight(120)
         self.media_placeholder = label("媒体预览", "video_placeholder")
         self.media_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.video = QVideoWidget()
@@ -345,21 +396,24 @@ class Window(QMainWindow):
         self.file_progress = QProgressBar(textVisible=False)
         self.file_progress.setAccessibleName("转录进度")
         source_language = label("音轨语言", "label")
-        self.offline_language = QComboBox()
-        self.offline_language.setAccessibleName("本地转录音轨语言")
-        for name, code in (
-            ("自动识别", None), ("日语", "ja"), ("英语", "en"), ("中文", "zh"),
-            ("韩语", "ko"), ("法语", "fr"), ("西班牙语", "es"),
-        ):
-            self.offline_language.addItem(name, code)
-        saved = self.settings.value("offline/language", "")
-        self.offline_language.setCurrentIndex(max(0, self.offline_language.findData(saved)))
+        self.offline_language = language_picker("本地转录音轨语言")
+        set_language_choice(self.offline_language, self.settings.value("offline/language", "") or None)
         self.offline_language.currentIndexChanged.connect(
             lambda _index: self.settings.setValue("offline/language", self.offline_language.currentData() or "")
         )
         source_language.setBuddy(self.offline_language)
         audio_options = row(source_language, self.offline_language)
         audio_options.setStretch(1, 1)
+        self.offline_model = offline_model_picker("提前转录模型")
+        saved_model = self.settings.value("offline/model", "auto", type=str)
+        self.offline_model.setCurrentIndex(max(0, self.offline_model.findData(saved_model)))
+        self.offline_model.currentIndexChanged.connect(
+            lambda: self.settings.setValue("offline/model", self.offline_model.currentData())
+        )
+        model_label = label("转录模型", "label")
+        model_label.setBuddy(self.offline_model)
+        model_options = row(model_label, self.offline_model)
+        model_options.setStretch(1, 1)
         self.start_file = button("加入转录任务", self.transcribe_file, primary=True)
         self.start_file.setEnabled(False)
         self.export_button = button("导出 SRT", self.export_srt)
@@ -367,14 +421,15 @@ class Window(QMainWindow):
         layout.addWidget(self.file_status)
         layout.addWidget(self.file_progress)
         layout.addLayout(audio_options)
+        layout.addLayout(model_options)
         layout.addLayout(row(self.start_file, self.export_button))
         return page
 
     def live_page(self):
-        page = QWidget()
+        page = QWidget(objectName="livePage")
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(18, 14, 18, 14)
-        layout.setSpacing(7)
+        layout.setContentsMargins(13, 9, 13, 9)
+        layout.setSpacing(6)
         layout.addWidget(label("语音片段发给识别服务，识别后的文字发给翻译服务。", "muted", wrap=True))
         self.devices = QComboBox()
         self.devices.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -382,9 +437,8 @@ class Window(QMainWindow):
         self.refresh_button = button("刷新设备", self.refresh_devices)
         device_label = label("播放设备", "label")
         device_label.setBuddy(self.devices)
-        layout.addWidget(device_label)
-        device_row = row(self.devices, self.refresh_button)
-        device_row.setStretch(0, 1)
+        device_row = row(device_label, self.devices, self.refresh_button)
+        device_row.setStretch(1, 1)
         layout.addLayout(device_row)
         legacy_url = os.environ.get("OPENAI_BASE_URL", "").strip().rstrip("/")
         initial = "siliconflow"
@@ -403,7 +457,19 @@ class Window(QMainWindow):
         services.setStretch(0, 1)
         services.setStretch(1, 1)
         layout.addLayout(services)
-        layout.addWidget(label("两步选择同一服务和地址时，密钥可只填一次。", "muted", wrap=True))
+        self.live_language = language_picker("实时字幕来源语言")
+        self.live_direct = False
+        set_language_choice(self.live_language, self.settings.value("api/source_language", "") or None)
+        source_label = label("来源语言", "label")
+        source_label.setBuddy(self.live_language)
+        language_row = row(source_label, self.live_language)
+        language_row.setStretch(1, 1)
+        layout.addLayout(language_row)
+        self.live_language_hint = label("", "muted", wrap=True)
+        layout.addWidget(self.live_language_hint)
+        self.live_language.currentIndexChanged.connect(self.update_live_language)
+        self.speech_service.provider.currentIndexChanged.connect(self.update_live_language)
+        self.update_live_language()
         layout.addStretch()
         self.audio_level = QProgressBar(textVisible=False)
         self.audio_level.setAccessibleName("回采音量")
@@ -419,7 +485,7 @@ class Window(QMainWindow):
     def deo_page(self):
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(18, 14, 18, 14)
+        layout.setContentsMargins(13, 9, 13, 9)
         layout.setSpacing(12)
         layout.addWidget(label("跟随 DeoVR 播放", "heading"))
         layout.addWidget(label("在同一台电脑的 DeoVR 设置中启用 Enable remote control，再在 DeoVR 打开视频。", "muted", wrap=True))
@@ -449,18 +515,19 @@ class Window(QMainWindow):
     def tasks_page(self):
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(18, 14, 18, 14)
+        layout.setContentsMargins(13, 9, 13, 9)
         layout.setSpacing(9)
         layout.addWidget(label("本地转录任务", "heading"))
         self.task_count = label("最多同时转录 2 个视频。", "muted", wrap=True)
         layout.addWidget(self.task_count)
         self.task_rows = {}
-        self.task_table = QTableWidget(0, 3)
-        self.task_table.setHorizontalHeaderLabels(["媒体文件", "状态", "进度"])
+        self.task_table = QTableWidget(0, 4)
+        self.task_table.setHorizontalHeaderLabels(["媒体文件", "状态", "进度", "来源语言"])
         header = self.task_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self.task_table.setColumnWidth(2, 104)
         self.task_table.verticalHeader().hide()
         self.task_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -475,26 +542,43 @@ class Window(QMainWindow):
         self.task_pause = button("暂停任务", self.toggle_task_pause)
         self.task_cancel = button("取消任务", self.cancel_task)
         self.task_open = button("打开媒体", self.open_task_media)
-        for action in (self.task_pause, self.task_cancel, self.task_open):
+        self.task_delete = button("删除记录", self.delete_task)
+        self.task_delete.setToolTip("删除所选任务记录，视频和 SRT 文件仍保存在原处。")
+        self.task_regenerate = button("重新生成", self.regenerate_task)
+        self.task_language = language_picker("选中任务的来源语言")
+        self.task_model = offline_model_picker("重新生成时使用的模型")
+        self.task_language_record = None
+        self.task_language.currentIndexChanged.connect(self.change_task_language)
+        for action in (self.task_pause, self.task_cancel, self.task_open, self.task_delete, self.task_regenerate, self.task_language):
             action.setEnabled(False)
         layout.addLayout(row(self.task_pause, self.task_cancel, self.task_open))
+        language_label = label("来源语言", "label")
+        language_label.setBuddy(self.task_language)
+        layout.addLayout(row(language_label, self.task_language, self.task_regenerate, self.task_delete))
+        model_label = label("重生成模型", "label")
+        model_label.setBuddy(self.task_model)
+        layout.addLayout(row(model_label, self.task_model))
         self.tasks.added.connect(self.task_added)
+        self.tasks.removed.connect(self.task_removed)
         self.tasks.changed.connect(self.task_changed)
         self.tasks.completed.connect(self.offline_completed)
         self.tasks.idle.connect(self.finish_close)
+        for task in self.tasks.tasks:
+            self.task_added(task)
         return page
 
     def preview_card(self):
         card = QFrame(objectName="card")
-        card.setMinimumWidth(300)
+        card.setMinimumWidth(315)
+        card.setMaximumWidth(430)
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(16, 15, 16, 17)
-        layout.setSpacing(8)
-        layout.addWidget(label("头显字幕", "heading"))
+        layout.setContentsMargins(18, 14, 18, 14)
+        layout.setSpacing(9)
+        layout.addWidget(label("头显字幕预览", "heading"))
         self.vr_status = label("SteamVR 未连接", "status", wrap=True)
         layout.addWidget(self.vr_status)
         self.preview = Preview()
-        layout.addWidget(self.preview)
+        layout.addWidget(self.preview, 1)
 
         self.position_mode = QComboBox()
         self.position_mode.setAccessibleName("字幕位置模式")
@@ -513,10 +597,14 @@ class Window(QMainWindow):
         sliders = QGridLayout()
         sliders.setContentsMargins(0, 0, 0, 0)
         sliders.setHorizontalSpacing(9)
-        sliders.setVerticalSpacing(1)
+        sliders.setVerticalSpacing(6)
         sliders.setColumnStretch(1, 1)
-        self.horizontal_slider = self.caption_slider(sliders, 0, "左右", "horizontal", -100, 100, 0, "cm")
-        self.height_slider = self.caption_slider(sliders, 1, "高低", "vertical", -70, 70, -35, "cm")
+        self.horizontal_slider = self.caption_slider(
+            sliders, 0, "左右", "horizontal", -MAX_HORIZONTAL_CM, MAX_HORIZONTAL_CM, 0, "cm"
+        )
+        self.height_slider = self.caption_slider(
+            sliders, 1, "高低", "vertical", -MAX_VERTICAL_CM, MAX_VERTICAL_CM, -35, "cm"
+        )
         self.distance_slider = self.caption_slider(sliders, 2, "远近", "distance", 100, 300, 155, "cm")
         self.transparency_slider = self.caption_slider(sliders, 3, "背景透明度", "transparency", 0, 100, 10, "%")
         for slider in (self.horizontal_slider, self.height_slider, self.distance_slider):
@@ -530,11 +618,13 @@ class Window(QMainWindow):
         actions = row(self.bilingual, button("显示测试字幕", self.test_caption))
         actions.setStretch(0, 1)
         layout.addLayout(actions)
-        layout.addStretch()
         self.subtitle_text = label("", "status", wrap=True)
-        self.subtitle_text.setMaximumHeight(48)
+        self.subtitle_text.ensurePolished()
+        self.subtitle_text.setFixedHeight(self.subtitle_text.fontMetrics().lineSpacing() * 2 + 2)
+        self.subtitle_text.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.subtitle_text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(self.subtitle_text)
+        layout.addStretch()
         return card
 
     def caption_slider(self, grid, index, name, setting, minimum, maximum, default, unit):
@@ -587,10 +677,20 @@ class Window(QMainWindow):
         self.open_media(Path(path))
 
     def open_media(self, selected, task=None):
+        new_media = self.path != selected
         if self.path is not None and self.path != selected:
             self.subtitle_path = None
             self.timeline = Timeline()
         self.path = selected
+        if new_media or (task and task.detected_language):
+            self.file_detected = task.detected_language if task else None
+            self.probe_request = None if self.file_detected else selected
+            if self.media_probe:
+                self.media_probe.cancel.set()
+            self.file_language_hint.setText(
+                f"识别为{language_name(self.file_detected)}" if self.file_detected else "正在识别语言…"
+            )
+            self.start_media_probe()
         if task and task.unsaved_timeline:
             self.subtitle_path = None
             self.timeline = task.unsaved_timeline
@@ -619,6 +719,28 @@ class Window(QMainWindow):
             message = "可播放预览或导出 SRT。" if self.timeline.cues else "可加载 SRT 或加入转录任务。"
             self.set_status(self.file_status, message)
         self.update_position(self.media.position())
+
+    def start_media_probe(self):
+        if self.media_probe or self.probe_request is None or self.closing:
+            return
+        probe = self.media_probe = LanguageProbe(self.probe_request, self)
+        self.probe_request = None
+        probe.detected.connect(self.media_language_detected)
+        probe.finished.connect(self.finish_media_probe)
+        probe.start()
+
+    def media_language_detected(self, path, code):
+        if path == self.path and code:
+            self.file_detected = code
+            self.file_language_hint.setText(f"识别为{language_name(code)}")
+        elif path == self.path and self.file_detected is None:
+            self.file_language_hint.setText("未识别语言")
+
+    def finish_media_probe(self):
+        self.media_probe.deleteLater()
+        self.media_probe = None
+        self.start_media_probe()
+        self.finish_close()
 
     def load_sidecar(self):
         try:
@@ -655,7 +777,7 @@ class Window(QMainWindow):
 
     def transcribe_file(self):
         if self.path:
-            self.queue_media([self.path])
+            self.queue_media([self.path], detected={self.path: self.file_detected})
 
     def import_folder(self):
         selected = QFileDialog.getExistingDirectory(
@@ -666,12 +788,15 @@ class Window(QMainWindow):
         dialog = FolderImportDialog(Path(selected), self)
         try:
             if dialog.exec() == QDialog.DialogCode.Accepted:
-                self.queue_media(dialog.selected_paths())
+                self.queue_media(dialog.selected_paths(), choices=dialog.selected_languages(), detected=dialog.detected)
         finally:
             dialog.deleteLater()
 
-    def queue_media(self, files):
-        created = self.tasks.enqueue(files, self.bilingual.isChecked(), self.offline_language.currentData())
+    def queue_media(self, files, *, choices=None, detected=None):
+        created = self.tasks.enqueue(
+            files, self.bilingual.isChecked(), self.offline_language.currentData(), choices=choices, detected=detected,
+            profile=self.offline_model.currentData(),
+        )
         self.tabs.setCurrentIndex(3)
         if created:
             self.task_table.selectRow(self.task_rows[created[0]])
@@ -690,7 +815,20 @@ class Window(QMainWindow):
         progress.setValue(0)
         progress.setAccessibleName(f"{task.path.name} 转录进度")
         self.task_table.setCellWidget(index, 2, progress)
+        self.task_table.setItem(index, 3, QTableWidgetItem())
         self.task_changed(task)
+
+    def task_removed(self, task):
+        index = self.task_rows.pop(task)
+        with QSignalBlocker(self.task_table):
+            self.task_table.removeRow(index)
+            for other, row_index in self.task_rows.items():
+                if row_index > index:
+                    self.task_rows[other] = row_index - 1
+        if self.tasks.tasks:
+            self.task_table.selectRow(min(index, len(self.tasks.tasks) - 1))
+        self.update_task_count()
+        self.update_task_actions()
 
     def task_changed(self, task):
         index = self.task_rows[task]
@@ -699,14 +837,26 @@ class Window(QMainWindow):
         state.setToolTip(task.detail)
         progress = self.task_table.cellWidget(index, 2)
         progress.setValue(task.progress)
-        active = sum(item.worker is not None for item in self.tasks.tasks)
-        waiting = sum(item.status == "waiting" for item in self.tasks.tasks)
-        self.task_count.setText(f"共 {len(self.tasks.tasks)} 项 · 处理中 {active} · 排队 {waiting}")
+        source = self.task_table.item(index, 3)
+        if task.language:
+            source.setText(f"手动 · {language_name(task.language)}")
+        elif task.detected_language:
+            source.setText(f"自动 · {language_name(task.detected_language)}")
+        else:
+            source.setText("自动 · 未识别" if task.status in FINISHED else "自动 · 待识别")
+        self.update_task_count()
+        if task.path == self.path and task.detected_language and not self.file_detected:
+            self.media_language_detected(task.path, task.detected_language)
         if task.path == self.path and task.status != "completed":
             self.file_progress.setValue(task.progress)
             info = task.detail if task.status in {"running", "failed"} and task.detail else STATUS_LABELS[task.status]
             self.set_status(self.file_status, info, task.status == "failed")
         self.update_task_actions()
+
+    def update_task_count(self):
+        active = sum(item.worker is not None for item in self.tasks.tasks)
+        waiting = sum(item.status == "waiting" for item in self.tasks.tasks)
+        self.task_count.setText(f"共 {len(self.tasks.tasks)} 项 · 处理中 {active} · 排队 {waiting}")
 
     def current_task(self):
         index = self.task_table.currentRow()
@@ -719,7 +869,43 @@ class Window(QMainWindow):
         self.task_pause.setText("继续任务" if status in {"paused", "pausing"} else "暂停任务")
         self.task_cancel.setEnabled(bool(task and status not in FINISHED and status != "cancelling"))
         self.task_open.setEnabled(bool(task and self.tabs.isTabEnabled(0)))
-        self.task_detail.setText((task.detail or STATUS_LABELS[status]) if task else "选择任务查看详情。")
+        history = bool(task and status in FINISHED and task.worker is None)
+        self.task_delete.setEnabled(history)
+        self.task_regenerate.setEnabled(history)
+        self.task_model.setEnabled(history)
+        self.task_language.setEnabled(bool(task and (history or (task.worker is None and status in {"waiting", "paused"}))))
+        with QSignalBlocker(self.task_language):
+            detected = task.detected_language if task else None
+            self.task_language.setItemText(0, f"自动 · {language_name(detected)}" if detected else "自动识别")
+            if task is not self.task_language_record:
+                set_language_choice(self.task_language, task.language if task else None)
+                profile = task.profile if task else "auto"
+                self.task_model.setCurrentIndex(max(0, self.task_model.findData(profile)))
+                self.task_language_record = task
+        if task:
+            model = OFFLINE_PROFILES.get(task.used_profile or task.profile, OFFLINE_PROFILES["standard"])
+            self.task_detail.setText(f"{model} · {task.detail or STATUS_LABELS[status]}")
+        else:
+            self.task_detail.setText("选择任务查看详情。")
+
+    def change_task_language(self):
+        if task := self.current_task():
+            self.tasks.set_language(task, self.task_language.currentData())
+
+    def delete_task(self):
+        if task := self.current_task():
+            self.tasks.remove(task)
+
+    def regenerate_task(self):
+        if task := self.current_task():
+            if not task.path.is_file():
+                self.task_detail.setText("找不到原媒体，无法重新生成。")
+                return
+            created = self.tasks.regenerate(task, self.task_language.currentData(), self.task_model.currentData())
+            if created:
+                self.task_table.selectRow(self.task_rows[created[0]])
+            else:
+                self.task_detail.setText("这个文件已有进行中的任务。")
 
     def toggle_task_pause(self):
         task = self.current_task()
@@ -904,6 +1090,30 @@ class Window(QMainWindow):
     def key_cache_error(self, message):
         self.set_status(self.live_status, message, True)
 
+    def update_live_language(self):
+        provider = self.speech_service.active
+        direct = provider == "japanese_direct"
+        if direct != self.live_direct:
+            with QSignalBlocker(self.live_language):
+                saved = self.settings.value("api/source_language", "") or None
+                set_language_choice(self.live_language, "ja" if direct else saved)
+            self.live_direct = direct
+        self.live_language.setEnabled(not direct)
+        self.translation_service.setEnabled(not direct and self.worker is None)
+        language = self.live_language.currentData()
+        if not direct:
+            self.settings.setValue("api/source_language", language or "")
+        if self.worker:
+            self.worker.language = language
+        if direct:
+            self.live_language_hint.setText("本机日语直译中文字幕，无需 API 密钥。")
+        elif language and provider in {"deepseek", "siliconflow"}:
+            self.live_language_hint.setText(f"{PROVIDERS[provider].name} 语音识别仍为自动，所选语言用于字幕翻译。")
+        elif provider == "local":
+            self.live_language_hint.setText("语音在本机识别，只有识别出的文字会发给翻译服务。")
+        else:
+            self.live_language_hint.setText("两步选择同一服务和地址时，密钥可只填一次。")
+
     def translate_live(self):
         if self.worker:
             self.stop_worker(self.start_live, self.live_status)
@@ -928,7 +1138,7 @@ class Window(QMainWindow):
         self.update_task_actions()
         self.start_live.setText("停止实时翻译")
         self.set_status(self.live_status, "正在打开播放设备")
-        self.worker = LiveWorker(self.devices.currentData(), config, self)
+        self.worker = LiveWorker(self.devices.currentData(), config, self, language=self.live_language.currentData())
         self.worker.status.connect(self.live_state)
         self.worker.subtitle.connect(self.live_subtitle)
         self.worker.level.connect(self.show_level)
@@ -944,7 +1154,7 @@ class Window(QMainWindow):
         if self.worker and not self.worker.cancel.is_set():
             self.display((translated, original))
             self.caption_timer.start(6500)
-            self.subtitle_text.setToolTip(f"音频分段完成至字幕返回 · {delay:.1f} 秒")
+            self.subtitle_text.setToolTip(f"最近一段语音到字幕显示 · 约 {delay:.1f} 秒")
 
     def show_level(self, level):
         self.audio_level.setValue(round(100 * min(1, level ** 0.5)))
@@ -966,6 +1176,7 @@ class Window(QMainWindow):
         self.update_task_actions()
         self.start_live.setText("开始实时翻译")
         self.release_worker()
+        self.update_live_language()
 
     def stop_worker(self, action, status):
         self.worker.cancel.set()
@@ -978,7 +1189,7 @@ class Window(QMainWindow):
         self.finish_close()
 
     def finish_close(self):
-        if self.closing and not self.worker and not self.tasks.has_active_workers():
+        if self.closing and not self.worker and not self.media_probe and not self.tasks.has_active_workers():
             QTimer.singleShot(0, self.close)
 
     def toggle_vr(self):
@@ -1063,7 +1274,6 @@ class Window(QMainWindow):
     def display(self, caption):
         if caption != self.caption:
             self.caption = caption
-            self.subtitle_text.setToolTip("")
             self.render_caption()
 
     def render_caption(self):
@@ -1075,6 +1285,7 @@ class Window(QMainWindow):
         else:
             self.preview.image = None
             self.subtitle_text.clear()
+        self.subtitle_text.setToolTip(self.subtitle_text.text())
         self.preview.update()
         self.push_caption_texture()
 
@@ -1099,7 +1310,9 @@ class Window(QMainWindow):
     def closeEvent(self, event):
         self.media.stop()
         self.tasks.shutdown()
-        if self.worker or self.tasks.has_active_workers():
+        if self.media_probe:
+            self.media_probe.cancel.set()
+        if self.worker or self.media_probe or self.tasks.has_active_workers():
             event.ignore()
             self.closing = True
             self.setEnabled(False)

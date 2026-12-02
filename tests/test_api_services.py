@@ -5,7 +5,8 @@ import unittest
 import wave
 from email.parser import BytesParser
 from email.policy import default
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import httpx
 import numpy as np
@@ -62,16 +63,17 @@ class ApiServiceTests(unittest.TestCase):
                 self.assertEqual(prefix, "data:audio/wav;base64")
                 self.assertTrue(base64.b64decode(encoded).startswith(b"RIFF"))
                 self.assertFalse(payload["stream"])
+                self.assertEqual(payload["asr_options"], {"language": "ja"})
                 content = "Good morning."
             else:
                 self.assertEqual(payload["messages"], [{"role": "user", "content": "Good morning."}])
-                self.assertEqual(payload["translation_options"], {"source_lang": "auto", "target_lang": "Chinese"})
+                self.assertEqual(payload["translation_options"], {"source_lang": "Japanese", "target_lang": "Chinese"})
                 content = "早上好。"
             return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
 
         config = ApiConfig(preset("dashscope", "speech", "test-key"), preset("dashscope", "translation", "test-key"))
         engine = self.engine(config, handler)
-        self.assertEqual(engine.translate(engine.transcribe(np.zeros(1600))), "早上好。")
+        self.assertEqual(engine.translate(engine.transcribe(np.zeros(1600), "ja"), "ja"), "早上好。")
         self.assertEqual(calls, ["qwen3-asr-flash", "qwen-mt-flash"])
 
     def test_deepseek_transcribes_only_the_uploaded_file_and_translates_with_the_same_key(self):
@@ -92,12 +94,14 @@ class ApiServiceTests(unittest.TestCase):
                     self.assertEqual((audio.getnchannels(), audio.getsampwidth(), audio.getframerate()), (1, 2, 16000))
                 return httpx.Response(200, json={"text": "Ready.", "request_id": "test", "duration_ms": 100})
             self.assertEqual(request.url.path, "/chat/completions")
-            self.assertEqual(json.loads(request.content)["model"], "deepseek-flash")
+            payload = json.loads(request.content)
+            self.assertEqual(payload["model"], "deepseek-flash")
+            self.assertIn("日语", payload["messages"][0]["content"])
             return httpx.Response(200, json={"choices": [{"message": {"content": "准备好了。"}}]})
 
         config = ApiConfig(preset("deepseek", "speech", "shared-key"), preset("deepseek", "translation", "shared-key"))
         engine = self.engine(config, handler)
-        self.assertEqual(engine.translate(engine.transcribe(np.zeros(1600))), "准备好了。")
+        self.assertEqual(engine.translate(engine.transcribe(np.zeros(1600), "ja"), "ja"), "准备好了。")
         self.assertEqual(paths, ["/v1/tools/asr", "/chat/completions"])
 
     def test_custom_compatibility_keeps_independently_configured_paths(self):
@@ -118,3 +122,30 @@ class ApiServiceTests(unittest.TestCase):
         self.assertEqual(engine.transcribe(np.zeros(1600)), "Ready.")
         with self.assertRaisesRegex(RuntimeError, r"字幕翻译请求失败（HTTP 401）"):
             engine.translate("Ready.")
+
+    def test_local_speech_uses_selected_language_and_creates_only_translation_client(self):
+        model = Mock()
+        model.transcribe.return_value = [SimpleNamespace(text=" 青い鍵。")], None
+        config = ApiConfig(preset("local", "speech", ""), preset("deepseek", "translation", "text-key"))
+        with patch("offline.load_whisper", return_value=model), patch.object(ApiEngine, "client_for") as client:
+            with_client = ApiEngine(config)
+            try:
+                self.assertEqual(with_client.transcribe(np.zeros(1600), "ja"), "青い鍵。")
+                self.assertEqual(model.transcribe.call_args.kwargs["language"], "ja")
+                client.assert_called_once_with(config.translation)
+            finally:
+                with_client.close()
+
+    def test_japanese_direct_produces_chinese_without_opening_http_clients(self):
+        model = Mock()
+        model.transcribe.return_value = [SimpleNamespace(text=" 我知道了。")], None
+        config = ApiConfig(preset("japanese_direct", "speech", ""), preset("deepseek", "translation", ""))
+        with patch("offline.load_direct_whisper", return_value=(model, "CPU")), patch.object(ApiEngine, "client_for") as client:
+            engine = ApiEngine(config)
+            try:
+                self.assertEqual(engine.transcribe(np.zeros(1600), "en"), "我知道了。")
+                self.assertEqual(model.transcribe.call_args.kwargs["language"], "ja")
+                self.assertEqual(model.transcribe.call_args.kwargs["task"], "translate")
+                client.assert_not_called()
+            finally:
+                engine.close()

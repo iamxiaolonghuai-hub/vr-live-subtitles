@@ -1,6 +1,12 @@
 QWidget { font-family: "Microsoft YaHei UI"; font-size: 14px; color: #19283a; }
 QMainWindow, QWidget#shell { background: #edf2f7; }
 QFrame#header, QFrame#card, QTabWidget::pane { background: #fff; border: 1px solid #d0dce8; border-radius: 13px; }
+QTabWidget::pane { padding: 5px; }
+QScrollArea#workspacePage, QScrollArea#workspacePage > QWidget > QWidget { background: #fff; }
+QScrollArea#workspacePage QScrollBar:vertical { width: 9px; background: #eef3f8; }
+QScrollArea#workspacePage QScrollBar::handle:vertical { min-height: 28px; background: #afc3d7; border-radius: 4px; }
+QScrollArea#workspacePage QScrollBar::add-line:vertical, QScrollArea#workspacePage QScrollBar::sub-line:vertical { height: 0; }
+QScrollArea#workspacePage QScrollBar::add-page:vertical, QScrollArea#workspacePage QScrollBar::sub-page:vertical { background: transparent; }
 QFrame#apiService { background: #f5f8fb; border: 1px solid #d0dce8; border-radius: 8px; }
 QLabel#brand { font-size: 27px; font-weight: 700; color: #14243b; }
 QLabel#heading { font-size: 19px; font-weight: 700; color: #172b44; }
@@ -13,7 +19,9 @@ QPushButton, QComboBox, QLineEdit {
 }
 QPushButton:hover { background: #edf6ff; border-color: #668cb1; }
 QLineEdit[readOnly="true"] { background: #f0f4f8; color: #405a72; }
-QFrame#apiService QComboBox, QFrame#apiService QLineEdit { min-height: 33px; padding: 0 9px; font-size: 13px; }
+QWidget#filePage QPushButton, QWidget#filePage QComboBox,
+QWidget#livePage QPushButton, QWidget#livePage QComboBox { min-height: 35px; }
+QFrame#apiService QComboBox, QFrame#apiService QLineEdit { min-height: 31px; padding: 0 9px; font-size: 13px; }
 QPushButton:focus, QComboBox:focus, QLineEdit:focus, QSlider:focus, QCheckBox:focus {
     border: 2px solid #245ab4;
 }

@@ -7,6 +7,7 @@ from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QTextL
 
 
 FONT = "Microsoft YaHei UI"
+OVERLAY_WIDTH_METERS = 1.28
 
 
 @dataclass(frozen=True)
@@ -106,7 +107,7 @@ class SteamOverlay:
             self.api = openvr.VROverlay()
             self.handle = self.api.createOverlay("vr-live-subtitles.caption", "VR Live Subtitles")
             self.api.setOverlayInputMethod(self.handle, openvr.VROverlayInputMethod_None)
-            self.api.setOverlayWidthInMeters(self.handle, 1.28)
+            self.api.setOverlayWidthInMeters(self.handle, OVERLAY_WIDTH_METERS)
         except Exception:
             self.disconnect()
             raise

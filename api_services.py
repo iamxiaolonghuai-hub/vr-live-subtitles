@@ -8,6 +8,8 @@ from urllib.parse import urlsplit
 import httpx
 import numpy as np
 
+from languages import SOURCE_LANGUAGES, language_name
+
 
 SAMPLE_RATE = 16000
 TRANSLATION_PROMPT = (
@@ -46,7 +48,11 @@ PROVIDERS = {
     "custom": Provider(
         "自定义兼容接口", "", "", "gpt-transcribe", "gpt-4.1-mini", editable_address=True,
     ),
+    "local": Provider("本地 Whisper", "", "", speech_model=""),
+    "japanese_direct": Provider("本地日语直译", "", "", speech_model=""),
 }
+
+LOCAL_SPEECH = {"local", "japanese_direct"}
 
 
 @dataclass(frozen=True)
@@ -61,6 +67,8 @@ class ApiEndpoint:
         preset_model = getattr(preset, model_kind)
         if preset_model is None:
             raise ValueError(f"{preset.name}不支持{stage}。")
+        if self.provider in LOCAL_SPEECH:
+            return
         url = self.validate_address(stage)
         if preset_model and not self.model:
             raise ValueError(f"请填写{stage}模型。")
@@ -99,15 +107,34 @@ class ApiConfig:
 
     def __post_init__(self):
         self.speech.validate("语音识别", "speech_model")
-        self.translation.validate("字幕翻译", "translation_model")
+        if not self.direct_translation:
+            self.translation.validate("字幕翻译", "translation_model")
+
+    @property
+    def direct_translation(self):
+        return self.speech.provider == "japanese_direct"
 
 
 class ApiEngine:
     def __init__(self, config: ApiConfig):
         self.config = config
+        self.local_speech = None
+        self.compute_device = None
+        if config.direct_translation:
+            from offline import load_direct_whisper
+
+            self.local_speech, self.compute_device = load_direct_whisper()
+        elif config.speech.provider == "local":
+            from offline import load_whisper
+
+            self.local_speech = load_whisper()
         with ExitStack() as stack:
-            self.speech_client = stack.enter_context(self.client_for(config.speech))
-            self.translation_client = stack.enter_context(self.client_for(config.translation))
+            self.speech_client = None
+            if self.local_speech is None:
+                self.speech_client = stack.enter_context(self.client_for(config.speech))
+            self.translation_client = None
+            if not config.direct_translation:
+                self.translation_client = stack.enter_context(self.client_for(config.translation))
             self.clients = stack.pop_all()
 
     @staticmethod
@@ -154,19 +181,33 @@ class ApiEngine:
         except (KeyError, IndexError, TypeError, AttributeError) as exc:
             raise RuntimeError(f"{label}接口未返回文字。") from exc
 
-    def transcribe(self, samples: np.ndarray) -> str:
+    def transcribe(self, samples: np.ndarray, language=None) -> str:
+        if self.config.direct_translation:
+            segments, _ = self.local_speech.transcribe(
+                samples, language="ja", task="translate", beam_size=1,
+                condition_on_previous_text=False, without_timestamps=True,
+            )
+            return "".join(segment.text for segment in segments).strip()
+        if self.local_speech is not None:
+            segments, _ = self.local_speech.transcribe(
+                samples, language=language, task="transcribe", beam_size=1, condition_on_previous_text=False,
+            )
+            return "".join(segment.text for segment in segments).strip()
         endpoint = self.config.speech
         label = f"{PROVIDERS[endpoint.provider].name}语音识别"
         audio = wav_bytes(samples)
         if endpoint.provider == "dashscope":
             data_uri = "data:audio/wav;base64," + base64.b64encode(audio).decode("ascii")
-            result = self._call(self.speech_client, "chat/completions", label, json={
+            payload = {
                 "model": endpoint.model,
                 "messages": [{"role": "user", "content": [
                     {"type": "input_audio", "input_audio": {"data": data_uri}},
                 ]}],
                 "stream": False,
-            })
+            }
+            if language:
+                payload["asr_options"] = {"language": language}
+            result = self._call(self.speech_client, "chat/completions", label, json=payload)
             return self._chat_text(result, label)
 
         if endpoint.provider == "deepseek":
@@ -177,6 +218,9 @@ class ApiEngine:
             form = {"model": endpoint.model}
             if endpoint.provider != "siliconflow":
                 form["response_format"] = "json"
+            if language and endpoint.provider in {"openai", "custom"}:
+                field_name = "languages[]" if endpoint.provider == "openai" and endpoint.model == "gpt-transcribe" else "language"
+                form[field_name] = language
         result = self._call(
             self.speech_client, path, label, data=form,
             files={"file": ("speech.wav", audio, "audio/wav")},
@@ -186,15 +230,19 @@ class ApiEngine:
         except (KeyError, TypeError, AttributeError) as exc:
             raise RuntimeError(f"{label}接口缺少 text 字段。") from exc
 
-    def translate(self, original: str) -> str:
+    def translate(self, original: str, language=None) -> str:
         endpoint = self.config.translation
         label = f"{PROVIDERS[endpoint.provider].name}字幕翻译"
         messages = [{"role": "user", "content": original}]
         payload = {"model": endpoint.model, "messages": messages}
         if endpoint.provider == "dashscope" and endpoint.model.startswith("qwen-mt-"):
-            payload["translation_options"] = {"source_lang": "auto", "target_lang": "Chinese"}
+            source_name = SOURCE_LANGUAGES.get(language, ("", "auto"))[1]
+            payload["translation_options"] = {"source_lang": source_name, "target_lang": "Chinese"}
         else:
-            messages.insert(0, {"role": "system", "content": TRANSLATION_PROMPT})
+            prompt = TRANSLATION_PROMPT
+            if language:
+                prompt += f"用户选择的来源语言为{language_name(language)}。"
+            messages.insert(0, {"role": "system", "content": prompt})
         if endpoint.provider == "deepseek":
             payload["thinking"] = {"type": "disabled"}
 

@@ -10,6 +10,8 @@ from PySide6.QtWidgets import (
     QDialog, QDialogButtonBox, QHeaderView, QLabel, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
 
+from languages import language_name, language_picker
+from offline import detect_media_language, load_whisper
 
 VIDEO_SUFFIXES = {".avi", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".ts", ".webm", ".wmv"}
 LANGUAGE_SIDECAR = re.compile(r"^(.+)\.[a-z]{2,3}(?:-[a-z0-9]{2,8})?(?:\.[0-9]+)?$", re.IGNORECASE)
@@ -53,6 +55,7 @@ def scan_videos(root: Path, cancel: Event):
 class FolderScanner(QThread):
     found = Signal(object)
     failed = Signal(str)
+    detected = Signal(object, object)
 
     def __init__(self, root, parent=None):
         super().__init__(parent)
@@ -61,9 +64,27 @@ class FolderScanner(QThread):
 
     def run(self):
         try:
-            self.found.emit(list(scan_videos(self.root, self.cancel)))
+            entries = list(scan_videos(self.root, self.cancel))
         except OSError as exc:
             self.failed.emit(str(exc))
+            return
+        if not entries or self.cancel.is_set():
+            self.found.emit(entries)
+            return
+        self.found.emit(entries)
+        try:
+            model = load_whisper()
+        except (RuntimeError, OSError):
+            return
+        for entry in entries:
+            if self.cancel.is_set():
+                return
+            try:
+                code = detect_media_language(model, entry.path, lambda: not self.cancel.is_set())
+            except (OSError, ValueError, RuntimeError, av.error.FFmpegError):
+                code = None
+            if not self.cancel.is_set():
+                self.detected.emit(entry.path, code)
 
 
 class FolderImportDialog(QDialog):
@@ -73,16 +94,19 @@ class FolderImportDialog(QDialog):
         self.resize(710, 460)
         self.root = root
         self.entries = []
-        self.cancelling = False
+        self.exit_code = None
+        self.languages = {}
+        self.detected = {}
         self.error = ""
         layout = QVBoxLayout(self)
         self.status = QLabel("正在扫描视频与字幕…")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
-        self.table = QTableWidget(0, 2)
-        self.table.setHorizontalHeaderLabels(["视频", "字幕"])
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["视频", "字幕", "来源语言"])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         self.table.verticalHeader().hide()
         layout.addWidget(self.table, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
@@ -102,12 +126,13 @@ class FolderImportDialog(QDialog):
         self.table.itemChanged.connect(self.update_selection)
         self.scanner = FolderScanner(root, self)
         self.scanner.found.connect(self.show_results)
+        self.scanner.detected.connect(self.show_language)
         self.scanner.failed.connect(self.scan_failed)
         self.scanner.finished.connect(self.scan_finished)
         self.scanner.start()
 
     def show_results(self, entries):
-        if self.cancelling:
+        if self.exit_code is not None:
             return
         self.entries = entries
         self.table.blockSignals(True)
@@ -120,18 +145,28 @@ class FolderImportDialog(QDialog):
             status = QTableWidgetItem(entry.subtitle_status)
             status.setFlags(status.flags() & ~Qt.ItemFlag.ItemIsEditable)
             self.table.setItem(index, 1, status)
+            picker = language_picker(f"{entry.path.name} 来源语言")
+            picker.setItemText(0, "自动 · 检测中")
+            self.table.setCellWidget(index, 2, picker)
+            self.languages[entry.path] = picker
         self.table.blockSignals(False)
+        self.select_missing.setEnabled(bool(entries))
+        self.select_all.setEnabled(bool(entries))
         self.select_without_subtitles()
+
+    def show_language(self, path, code):
+        self.detected[path] = code
+        self.languages[path].setItemText(0, f"自动 · {language_name(code)}")
 
     def scan_failed(self, error):
         self.error = error
 
     def scan_finished(self):
-        if self.cancelling:
-            super().reject()
+        if self.exit_code is not None:
+            self.done(self.exit_code)
             return
-        self.select_missing.setEnabled(bool(self.entries))
-        self.select_all.setEnabled(bool(self.entries))
+        for path in self.languages.keys() - self.detected.keys():
+            self.show_language(path, None)
         self.update_selection()
 
     def select_without_subtitles(self):
@@ -156,18 +191,30 @@ class FolderImportDialog(QDialog):
             if self.table.item(index, 0) and self.table.item(index, 0).checkState() == Qt.CheckState.Checked
         ]
 
+    def selected_languages(self):
+        return {path: self.languages[path].currentData() for path in self.selected_paths()}
+
     def update_selection(self, _item=None):
-        if self.scanner.isRunning():
+        if self.exit_code is not None or (self.scanner.isRunning() and not self.entries):
             return
         chosen = len(self.selected_paths())
         message = f"扫描失败。{self.error}" if self.error else f"发现 {len(self.entries)} 个视频，已选择 {chosen} 个。"
+        if self.scanner.isRunning():
+            message += " 正在识别音轨语言。"
         self.status.setText(message)
         self.import_button.setEnabled(bool(chosen))
 
     def reject(self):
+        self.close_after_scan(QDialog.DialogCode.Rejected)
+
+    def accept(self):
+        self.close_after_scan(QDialog.DialogCode.Accepted)
+
+    def close_after_scan(self, result):
         if self.scanner.isRunning():
-            self.cancelling = True
-            self.status.setText("正在停止扫描…")
+            self.exit_code = result
+            self.import_button.setEnabled(False)
+            self.status.setText("正在结束语言检测…")
             self.scanner.cancel.set()
         else:
-            super().reject()
+            self.done(result)
